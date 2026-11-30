@@ -177,3 +177,6 @@ the staged old-tree deletions or discard the untracked Go implementation.
   helper for the browser step, a milestone review under `reviews/`. Deploying
   needs `PIBASE_WEBAUTHN_ORIGINS` set to the web apps' origins, a gateway image
   rebuild, and then `bootstrap` to upgrade existing projects.
+- Audit fixes: adding or finishing a factor needs `aal2` once a verified factor
+  exists (closes a password-only path to `aal2` that already existed for TOTP);
+  day-old unfinished enrolments are removed. Report: `reports/PASSKEYS.md`.

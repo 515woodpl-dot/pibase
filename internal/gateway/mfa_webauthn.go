@@ -195,6 +195,12 @@ func (s *Server) authWebAuthnEnroll(w http.ResponseWriter, r *http.Request, p pr
 		if err := tx.QueryRow(r.Context(), `SELECT COALESCE(email,username,'') FROM auth.users WHERE id=$1`, claims.Subject).Scan(&email); err != nil {
 			return err
 		}
+		if err := stepUpForNewFactor(r.Context(), tx, claims, ""); err != nil {
+			return err
+		}
+		if err := dropStaleUnverifiedFactors(r.Context(), tx, claims.Subject); err != nil {
+			return err
+		}
 		if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM auth.mfa_factors WHERE user_id=$1`, claims.Subject).Scan(&count); err != nil {
 			return err
 		}
@@ -327,6 +333,9 @@ FOR UPDATE OF c,f`, req.ChallengeID, factorID, claims.Subject).Scan(&encrypted, 
 				return httpError(http.StatusBadRequest, "invalid passkey")
 			}
 		} else {
+			if err := stepUpForNewFactor(r.Context(), tx, claims, factorID); err != nil {
+				return err
+			}
 			parsed, err := protocol.ParseCredentialCreationResponseBytes(req.Credential)
 			if err != nil {
 				return httpError(http.StatusBadRequest, "invalid passkey response")

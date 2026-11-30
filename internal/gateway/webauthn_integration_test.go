@@ -22,6 +22,7 @@ import (
 	"github.com/515woodpl-dot/pibase/internal/control"
 	"github.com/515woodpl-dot/pibase/internal/keys"
 	"github.com/fxamacker/cbor/v2"
+	"github.com/jackc/pgx/v5"
 )
 
 const testAppOrigin = "https://app.example.test"
@@ -129,12 +130,13 @@ func (k *softPasskey) assert(t *testing.T, options map[string]any, origin string
 }
 
 type waEnv struct {
-	server    *Server
-	t         *testing.T
-	url       string
-	anon      string
-	jwtSecret []byte
-	client    *http.Client
+	projectURL string
+	server     *Server
+	t          *testing.T
+	url        string
+	anon       string
+	jwtSecret  []byte
+	client     *http.Client
 }
 
 // resetRates clears the per-minute sign-in counters so one test can make more
@@ -266,7 +268,7 @@ func newWebAuthnEnv(t *testing.T) (*waEnv, func()) {
 		t.Fatal(err)
 	}
 	httpServer := httptest.NewServer(server.Handler())
-	env := &waEnv{server: server, t: t, url: httpServer.URL, anon: p.AnonKey, jwtSecret: gatewayJWTSecret(t, adminURL, p.ID, masterKey), client: httpServer.Client()}
+	env := &waEnv{projectURL: databaseURL(t, adminURL, p.Database, parsedUsername(t, adminURL), urlPassword(t, adminURL)), server: server, t: t, url: httpServer.URL, anon: p.AnonKey, jwtSecret: gatewayJWTSecret(t, adminURL, p.ID, masterKey), client: httpServer.Client()}
 	return env, func() { httpServer.Close(); server.Close(); cleanupGatewayProject(t, adminURL, p) }
 }
 
@@ -305,14 +307,29 @@ func TestWebAuthnPasskeyFactor(t *testing.T) {
 	pk := newSoftPasskey(t, "app.example.test")
 	// Registering a passkey upgrades (and so ends) the aal1 session, so later steps sign in again.
 	fresh1 := func() string { e.resetRates(); return e.login(email, "correct horse battery staple") }
+	var factorID string
+	counter := uint32(100) // the stored signature counter only moves forward
+	// aal2 signs in and answers with the registered passkey: the session that may add factors.
+	aal2 := func() string {
+		access := fresh1()
+		status, body := e.challenge(access, factorID, testAppOrigin)
+		e.want(200, status, body)
+		started := decodeMap(t, body)
+		counter++
+		reply := pk.assert(t, nested(started, "webauthn", "credential_request_options"), testAppOrigin, 0x05, counter, nil)
+		status, body = e.call(http.MethodPost, "/auth/v1/factors/"+factorID+"/verify", access, testAppOrigin, `{"challenge_id":"`+started["id"].(string)+`","credential":`+reply+`}`)
+		e.want(200, status, body)
+		return decodeMap(t, body)["access_token"].(string)
+	}
 
 	t.Run("registration upgrades the session to aal2 with the webauthn method", func(t *testing.T) {
-		factorID, aal2 := e.enrol(access, "my phone", pk)
-		c := e.claims(aal2)
+		var upgraded string
+		factorID, upgraded = e.enrol(access, "my phone", pk)
+		c := e.claims(upgraded)
 		if c.AAL != "aal2" || !bytes.Contains(c.JSON, []byte(`"method":"webauthn"`)) {
 			t.Fatalf("claims after registration: %s", c.JSON)
 		}
-		status, body := e.call(http.MethodGet, "/auth/v1/user", aal2, "", "")
+		status, body := e.call(http.MethodGet, "/auth/v1/user", upgraded, "", "")
 		e.want(200, status, body)
 		if !bytes.Contains(body, []byte(`"factor_type":"webauthn"`)) || !bytes.Contains(body, []byte(`"status":"verified"`)) {
 			t.Fatalf("user factors: %s", body)
@@ -395,8 +412,66 @@ func TestWebAuthnPasskeyFactor(t *testing.T) {
 		})
 	})
 
-	t.Run("origins that are not allowed cannot use passkeys", func(t *testing.T) {
+	t.Run("with a verified passkey, a password-only session cannot add another factor", func(t *testing.T) {
 		access := fresh1()
+		status, body := e.call(http.MethodPost, "/auth/v1/factors", access, testAppOrigin, `{"factor_type":"webauthn","friendly_name":"attacker key"}`)
+		e.want(422, status, body)
+		status, body = e.call(http.MethodPost, "/auth/v1/factors", access, "", `{"factor_type":"totp","friendly_name":"attacker app"}`)
+		e.want(422, status, body)
+	})
+
+	t.Run("an aal2 session can add another factor", func(t *testing.T) {
+		status, body := e.call(http.MethodPost, "/auth/v1/factors", aal2(), "", `{"factor_type":"totp","friendly_name":"backup app"}`)
+		e.want(200, status, body)
+	})
+
+	t.Run("an enrolment started earlier cannot be finished with a password-only session", func(t *testing.T) {
+		status, body := e.call(http.MethodPost, "/auth/v1/factors", aal2(), testAppOrigin, `{"factor_type":"webauthn","friendly_name":"half done"}`)
+		e.want(200, status, body)
+		started := decodeMap(t, body)
+		stranger := newSoftPasskey(t, "app.example.test")
+		reply := stranger.register(t, nested(started, "webauthn", "credential_creation_options"), testAppOrigin, 0x45)
+		status, body = e.call(http.MethodPost, "/auth/v1/factors/"+started["id"].(string)+"/verify", fresh1(), testAppOrigin, `{"challenge_id":"`+started["challenge_id"].(string)+`","credential":`+reply+`}`)
+		e.want(422, status, body)
+	})
+
+	t.Run("a TOTP enrolment started earlier cannot be finished with a password-only session", func(t *testing.T) {
+		status, body := e.call(http.MethodPost, "/auth/v1/factors", aal2(), "", `{"factor_type":"totp","friendly_name":"half done app"}`)
+		e.want(200, status, body)
+		started := decodeMap(t, body)
+		secret, _ := nested(started, "totp")["secret"].(string)
+		password := fresh1()
+		status, body = e.challenge(password, started["id"].(string), "")
+		e.want(200, status, body)
+		code, err := totpCode(secret, time.Now().Unix()/30)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, body = e.call(http.MethodPost, "/auth/v1/factors/"+started["id"].(string)+"/verify", password, "", `{"challenge_id":"`+decodeMap(t, body)["id"].(string)+`","code":"`+code+`"}`)
+		e.want(422, status, body)
+	})
+
+	t.Run("enrolments abandoned for more than a day are cleaned up", func(t *testing.T) {
+		conn, err := pgx.Connect(context.Background(), e.projectURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(context.Background())
+		var stale string
+		if err := conn.QueryRow(context.Background(), `INSERT INTO auth.mfa_factors(id,user_id,factor_type,status,friendly_name,secret_encrypted,created_at)
+SELECT gen_random_uuid(), user_id, 'totp', 'unverified', 'stale', '\x00', now() - interval '2 days' FROM auth.mfa_factors WHERE id=$1 RETURNING id::text`, factorID).Scan(&stale); err != nil {
+			t.Fatal(err)
+		}
+		status, body := e.call(http.MethodPost, "/auth/v1/factors", aal2(), "", `{"factor_type":"totp","friendly_name":"fresh"}`)
+		e.want(200, status, body)
+		var left int
+		if err := conn.QueryRow(context.Background(), `SELECT count(*) FROM auth.mfa_factors WHERE id=$1`, stale).Scan(&left); err != nil || left != 0 {
+			t.Fatalf("stale enrolment still there (%d, %v)", left, err)
+		}
+	})
+
+	t.Run("origins that are not allowed cannot use passkeys", func(t *testing.T) {
+		access := aal2()
 		status, body := e.call(http.MethodPost, "/auth/v1/factors", access, "https://evil.example.test", `{"factor_type":"webauthn","friendly_name":"x"}`)
 		e.want(403, status, body)
 		status, body = e.call(http.MethodPost, "/auth/v1/factors", access, "", `{"factor_type":"webauthn","friendly_name":"x"}`)
@@ -408,7 +483,7 @@ func TestWebAuthnPasskeyFactor(t *testing.T) {
 	})
 
 	t.Run("a passkey that skips the fingerprint check cannot be registered", func(t *testing.T) {
-		access := fresh1()
+		access := aal2()
 		weak := newSoftPasskey(t, "app.example.test")
 		status, body := e.call(http.MethodPost, "/auth/v1/factors", access, testAppOrigin, `{"factor_type":"webauthn","friendly_name":"no-uv"}`)
 		e.want(200, status, body)
@@ -419,7 +494,7 @@ func TestWebAuthnPasskeyFactor(t *testing.T) {
 	})
 
 	t.Run("the same authenticator cannot be registered twice", func(t *testing.T) {
-		access := fresh1()
+		access := aal2()
 		status, body := e.call(http.MethodPost, "/auth/v1/factors", access, testAppOrigin, `{"factor_type":"webauthn","friendly_name":"again"}`)
 		e.want(200, status, body)
 		started := decodeMap(t, body)
@@ -433,7 +508,7 @@ func TestWebAuthnPasskeyFactor(t *testing.T) {
 	})
 
 	t.Run("a passkey cannot be answered with a TOTP code and vice versa", func(t *testing.T) {
-		access := fresh1()
+		access := aal2()
 		status, body := e.call(http.MethodPost, "/auth/v1/factors", access, testAppOrigin, `{"factor_type":"webauthn","friendly_name":"pending"}`)
 		e.want(200, status, body)
 		started := decodeMap(t, body)

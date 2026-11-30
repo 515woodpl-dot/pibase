@@ -110,7 +110,11 @@ the instance master key (like TOTP secrets) and is re-encrypted when a project i
 exported and imported on another server. A signature counter that goes backwards
 is refused as a possible cloned authenticator, challenges expire after five
 minutes and are single-use, and the existing authentication rate limit applies.
-Removing a verified passkey needs an `aal2` session. Existing projects are
+Removing a verified passkey needs an `aal2` session. Once a user has any
+verified factor, adding another factor (or finishing one started earlier) needs
+an `aal2` session too, for TOTP and passkeys alike, so a password alone cannot
+register a new factor; enrolments left unfinished for a day are removed.
+Existing projects are
 upgraded to schema version 16 on the next `bootstrap`; the upgrade only widens
 the factor type and adds one nullable column, and can be repeated safely.
 Passkey sign-in without a password is not implemented.

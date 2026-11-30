@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/515woodpl-dot/pibase/internal/auth"
+	"github.com/515woodpl-dot/pibase/internal/keys"
 	"github.com/515woodpl-dot/pibase/internal/secretbox"
 	"github.com/jackc/pgx/v5"
 	qrcode "github.com/skip2/go-qrcode"
@@ -39,6 +40,32 @@ type mfaFactor struct {
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 	LastChallenged *time.Time `json:"last_challenged_at,omitempty"`
+}
+
+// stepUpForNewFactor stops a password-only (aal1) session from adding or
+// finishing a factor once the user already has a verified one. Otherwise anyone
+// who knows the password could register their own factor and reach aal2,
+// skipping the real second factor. exceptFactorID is the factor being finished.
+func stepUpForNewFactor(ctx context.Context, tx pgx.Tx, claims keys.Claims, exceptFactorID string) error {
+	if claims.AAL == "aal2" {
+		return nil
+	}
+	var verified int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM auth.mfa_factors WHERE user_id=$1 AND status='verified' AND id::text<>$2`, claims.Subject, exceptFactorID).Scan(&verified); err != nil {
+		return err
+	}
+	if verified > 0 {
+		return httpError(http.StatusUnprocessableEntity, "aal2 session required to add another MFA factor")
+	}
+	return nil
+}
+
+// dropStaleUnverifiedFactors removes enrolments that were started more than a
+// day ago and never finished, so abandoned attempts do not fill the 10-factor
+// limit.
+func dropStaleUnverifiedFactors(ctx context.Context, tx pgx.Tx, userID string) error {
+	_, err := tx.Exec(ctx, `DELETE FROM auth.mfa_factors WHERE user_id=$1 AND status='unverified' AND created_at < now() - interval '1 day'`, userID)
+	return err
 }
 
 func (s *Server) authMFAEnroll(w http.ResponseWriter, r *http.Request) {
@@ -93,6 +120,12 @@ func (s *Server) authMFAEnroll(w http.ResponseWriter, r *http.Request) {
 	err = s.adminTx(r.Context(), p, func(tx pgx.Tx) error {
 		var count int
 		if err := tx.QueryRow(r.Context(), `SELECT COALESCE(email,username,'') FROM auth.users WHERE id=$1`, claims.Subject).Scan(&email); err != nil {
+			return err
+		}
+		if err := stepUpForNewFactor(r.Context(), tx, claims, ""); err != nil {
+			return err
+		}
+		if err := dropStaleUnverifiedFactors(r.Context(), tx, claims.Subject); err != nil {
 			return err
 		}
 		if err := tx.QueryRow(r.Context(), `SELECT count(*) FROM auth.mfa_factors WHERE user_id=$1`, claims.Subject).Scan(&count); err != nil {
@@ -235,15 +268,20 @@ func (s *Server) authMFAVerify(w http.ResponseWriter, r *http.Request) {
 		var expires time.Time
 		var verified *time.Time
 		var lastCounter *int64
-		var email string
-		err := tx.QueryRow(r.Context(), `SELECT f.secret_encrypted,c.expires_at,c.verified_at,f.last_used_counter,COALESCE(u.email,'')
+		var email, status string
+		err := tx.QueryRow(r.Context(), `SELECT f.secret_encrypted,c.expires_at,c.verified_at,f.last_used_counter,COALESCE(u.email,''),f.status
 FROM auth.mfa_challenges c
 JOIN auth.mfa_factors f ON f.id=c.factor_id
 JOIN auth.users u ON u.id=f.user_id
 WHERE c.id=$1 AND c.factor_id=$2 AND c.user_id=$3 AND f.factor_type='totp'
-FOR UPDATE OF c,f`, req.ChallengeID, factorID, claims.Subject).Scan(&encrypted, &expires, &verified, &lastCounter, &email)
+FOR UPDATE OF c,f`, req.ChallengeID, factorID, claims.Subject).Scan(&encrypted, &expires, &verified, &lastCounter, &email, &status)
 		if err != nil || verified != nil || !expires.After(time.Now()) {
 			return httpError(http.StatusBadRequest, "invalid or expired MFA challenge")
+		}
+		if status != "verified" {
+			if err := stepUpForNewFactor(r.Context(), tx, claims, factorID); err != nil {
+				return err
+			}
 		}
 		secret, err := secretbox.Decrypt(s.masterKey, encrypted)
 		if err != nil {
