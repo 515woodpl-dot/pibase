@@ -309,7 +309,7 @@ CREATE INDEX sign_in_events_created_idx ON auth.sign_in_events(created_at DESC);
 CREATE TABLE auth.mfa_factors (
   id uuid PRIMARY KEY,
   user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  factor_type text NOT NULL CHECK (factor_type = 'totp'),
+  factor_type text NOT NULL CHECK (factor_type IN ('totp','webauthn')),
   status text NOT NULL DEFAULT 'unverified' CHECK (status IN ('unverified','verified')),
   friendly_name text,
   secret_encrypted bytea NOT NULL,
@@ -326,6 +326,7 @@ CREATE TABLE auth.mfa_challenges (
   user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   expires_at timestamptz NOT NULL,
   verified_at timestamptz,
+  webauthn_session bytea,
   created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX mfa_challenges_factor_idx ON auth.mfa_challenges(factor_id,created_at DESC);

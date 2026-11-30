@@ -239,3 +239,30 @@ password automatically.
 The `pibase/m0` worktree intentionally contains the large replacement of the
 old Node/PocketBase application with the Go/PostgreSQL design. Do not restore
 the staged old-tree deletions or discard the untracked Go implementation.
+
+## Passkeys (WebAuthn) as an MFA factor
+
+- New factor type `webauthn` in the existing MFA endpoints (enroll, challenge,
+  verify) using `github.com/go-webauthn/webauthn` v0.11.2 (chosen because it
+  still builds with the repo's Go 1.23 directive; `go.mod` keeps `go 1.23.0`).
+  Code: `internal/gateway/mfa_webauthn.go`; small branches in `mfa.go`.
+- Schema version 16: the factor type check accepts `webauthn`, and
+  `auth.mfa_challenges.webauthn_session` (nullable) keeps the pending session.
+  Both new-project DDL and the idempotent upgrade SQL changed. The credential is
+  stored encrypted in `secret_encrypted`, so export/import re-encryption needs
+  no change.
+- Relying party = the web app origin (`Origin` header) checked against the
+  gateway's own origin or `PIBASE_WEBAUTHN_ORIGINS` (also passed through
+  `compose.yaml`). User verification required; no attestation.
+- Tests (real Postgres, software authenticator): `TestWebAuthnPasskeyFactor`
+  (registration, sign-in, replay, wrong key, no user verification, wrong origin,
+  backwards counter, wrong challenge, duplicate device, origin allow-list),
+  `TestPasskeyFactorSurvivesProjectMove`,
+  `TestBootstrapUpgradeAddsPasskeyFactorsKeepingTOTP`.
+- Not done: passkey-only sign-in (no password), recovery codes, a Supabase-JS
+  helper for the browser step, a milestone review under `reviews/`. Deploying
+  needs `PIBASE_WEBAUTHN_ORIGINS` set to the web apps' origins, a gateway image
+  rebuild, and then `bootstrap` to upgrade existing projects.
+- Audit fixes: adding or finishing a factor needs `aal2` once a verified factor
+  exists (closes a password-only path to `aal2` that already existed for TOTP);
+  day-old unfinished enrolments are removed. Report: `reports/PASSKEYS.md`.

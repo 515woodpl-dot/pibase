@@ -18,8 +18,9 @@ import (
 // auth.role(), the storage path helpers and write hook, and lets the project
 // admin create and update buckets; version 12 adds server-owned app metadata;
 // version 13 adds sign-in audit events; version 14 adds username sign-in;
-// version 15 adds SQL-callable auth administration helpers.
-const currentProjectSchemaVersion = 15
+// version 15 adds SQL-callable auth administration helpers; version 16 adds
+// passkey (WebAuthn) MFA factors.
+const currentProjectSchemaVersion = 16
 
 // sessionUpgradeSQL records which sign-in session each refresh token belongs
 // to. Rows written before this column existed are their own session.
