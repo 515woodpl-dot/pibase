@@ -211,6 +211,13 @@ of the site:
   `PIBASE_COOKIE_ORIGINS`. Same-site deployment is recommended because browsers
   may block third-party cookies. (`TestHttpOnlyCookieSession`,
   `TestCookieBrowserClientRestoresWithoutLocalStorage`)
+* Passkeys (WebAuthn) work as an MFA factor type through the same
+  `supabase-js` factor endpoints (`factor_type: 'webauthn'`); the browser step
+  uses the response fields `webauthn.credential_creation_options` /
+  `webauthn.credential_request_options` with any WebAuthn helper such as
+  `@simplewebauthn/browser`. The web app's origin must be listed in
+  `PIBASE_WEBAUTHN_ORIGINS`. (`TestWebAuthnPasskeyFactor`,
+  `TestPasskeyFactorSurvivesProjectMove`)
 * Checked in Chromium with two tabs, both lock kinds, and the page on a
   different origin from the gateway (`TestBrowserAuthClient`, run with
   `PIBASE_TEST_BROWSER=1` and Playwright installed). Not yet checked in Safari

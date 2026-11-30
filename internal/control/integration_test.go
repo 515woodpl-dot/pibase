@@ -424,3 +424,83 @@ func cleanupProject(t *testing.T, adminURL string, p Project) {
 		c.Close(ctx)
 	}
 }
+
+// A project created before passkeys existed has a factor table that only
+// accepts 'totp'. Bootstrap must widen it without touching existing factors,
+// and running it again must change nothing.
+func TestBootstrapUpgradeAddsPasskeyFactorsKeepingTOTP(t *testing.T) {
+	adminURL := os.Getenv("PIBASE_TEST_ADMIN_DATABASE_URL")
+	if adminURL == "" {
+		t.Skip("PIBASE_TEST_ADMIN_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	const password = "integration-auth-password"
+	if err := Bootstrap(ctx, adminURL, password); err != nil {
+		t.Fatal(err)
+	}
+	p, err := CreateProject(ctx, adminURL, "passkey-upgrade", bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupProject(t, adminURL, p)
+	projectURL, _ := withDatabase(adminURL, p.Database)
+	conn, err := pgx.Connect(ctx, projectURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Put the database back the way a version-15 project looks, with one TOTP factor in it.
+	if _, err = conn.Exec(ctx, `
+ALTER TABLE auth.mfa_factors DROP CONSTRAINT mfa_factors_factor_type_check;
+ALTER TABLE auth.mfa_factors ADD CONSTRAINT mfa_factors_factor_type_check CHECK (factor_type = 'totp');
+ALTER TABLE auth.mfa_challenges DROP COLUMN webauthn_session;
+INSERT INTO auth.users(id,email,password_hash) VALUES ('00000000-0000-4000-8000-000000000001','upgrade@example.test','x');
+INSERT INTO auth.mfa_factors(id,user_id,factor_type,status,friendly_name,secret_encrypted)
+  VALUES ('00000000-0000-4000-8000-0000000000aa','00000000-0000-4000-8000-000000000001','totp','verified','old phone','\x0102');`); err != nil {
+		conn.Close(ctx)
+		t.Fatal(err)
+	}
+	if _, err = conn.Exec(ctx, `INSERT INTO auth.mfa_factors(id,user_id,factor_type,secret_encrypted) VALUES (gen_random_uuid(),'00000000-0000-4000-8000-000000000001','webauthn','\x00')`); err == nil {
+		conn.Close(ctx)
+		t.Fatal("an old project should not accept a webauthn factor before the upgrade")
+	}
+	conn.Close(ctx)
+	controlURL, _ := withDatabase(adminURL, "_control")
+	controlConn, err := pgx.Connect(ctx, controlURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer controlConn.Close(ctx)
+	if _, err = controlConn.Exec(ctx, `UPDATE control.projects SET schema_version=15 WHERE id=$1`, p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	for run := 1; run <= 2; run++ { // the second run proves the upgrade is repeatable
+		if err := Bootstrap(ctx, adminURL, password); err != nil {
+			t.Fatalf("bootstrap run %d: %v", run, err)
+		}
+	}
+	conn, err = pgx.Connect(ctx, projectURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	var totp, hasColumn bool
+	if err := conn.QueryRow(ctx, `SELECT
+  EXISTS(SELECT 1 FROM auth.mfa_factors WHERE id='00000000-0000-4000-8000-0000000000aa' AND factor_type='totp' AND status='verified' AND secret_encrypted='\x0102'),
+  EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='auth' AND table_name='mfa_challenges' AND column_name='webauthn_session')`).Scan(&totp, &hasColumn); err != nil {
+		t.Fatal(err)
+	}
+	if !totp || !hasColumn {
+		t.Fatalf("after upgrade: existing TOTP factor kept=%v, passkey column=%v", totp, hasColumn)
+	}
+	if _, err = conn.Exec(ctx, `INSERT INTO auth.mfa_factors(id,user_id,factor_type,secret_encrypted) VALUES (gen_random_uuid(),'00000000-0000-4000-8000-000000000001','webauthn','\x00')`); err != nil {
+		t.Fatalf("a webauthn factor is refused after the upgrade: %v", err)
+	}
+	if _, err = conn.Exec(ctx, `INSERT INTO auth.mfa_factors(id,user_id,factor_type,secret_encrypted) VALUES (gen_random_uuid(),'00000000-0000-4000-8000-000000000001','sms','\x00')`); err == nil {
+		t.Fatal("unknown factor types must still be refused")
+	}
+	var version int
+	if err := controlConn.QueryRow(ctx, `SELECT schema_version FROM control.projects WHERE id=$1`, p.ID).Scan(&version); err != nil || version != currentProjectSchemaVersion {
+		t.Fatalf("schema version = %d err=%v, want %d", version, err, currentProjectSchemaVersion)
+	}
+}

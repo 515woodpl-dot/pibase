@@ -111,7 +111,7 @@ ALTER TABLE auth.refresh_tokens
 CREATE TABLE IF NOT EXISTS auth.mfa_factors (
   id uuid PRIMARY KEY,
   user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
-  factor_type text NOT NULL CHECK (factor_type = 'totp'),
+  factor_type text NOT NULL CHECK (factor_type IN ('totp','webauthn')),
   status text NOT NULL DEFAULT 'unverified' CHECK (status IN ('unverified','verified')),
   friendly_name text,
   secret_encrypted bytea NOT NULL,
@@ -131,6 +131,11 @@ CREATE TABLE IF NOT EXISTS auth.mfa_challenges (
   verified_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+-- Passkeys (WebAuthn): widen the factor type on databases created before they existed, and
+-- keep the pending registration / sign-in session of a passkey challenge.
+ALTER TABLE auth.mfa_factors DROP CONSTRAINT IF EXISTS mfa_factors_factor_type_check;
+ALTER TABLE auth.mfa_factors ADD CONSTRAINT mfa_factors_factor_type_check CHECK (factor_type IN ('totp','webauthn'));
+ALTER TABLE auth.mfa_challenges ADD COLUMN IF NOT EXISTS webauthn_session bytea;
 CREATE INDEX IF NOT EXISTS mfa_challenges_factor_idx
   ON auth.mfa_challenges(factor_id,created_at DESC);
 REVOKE ALL ON auth.mfa_factors,auth.mfa_challenges FROM PUBLIC;

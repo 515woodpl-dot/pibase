@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -22,11 +23,12 @@ import (
 )
 
 type mfaRequest struct {
-	FactorType  string `json:"factor_type"`
-	Friendly    string `json:"friendly_name"`
-	Issuer      string `json:"issuer"`
-	ChallengeID string `json:"challenge_id"`
-	Code        string `json:"code"`
+	FactorType  string          `json:"factor_type"`
+	Friendly    string          `json:"friendly_name"`
+	Issuer      string          `json:"issuer"`
+	ChallengeID string          `json:"challenge_id"`
+	Code        string          `json:"code"`
+	Credential  json.RawMessage `json:"credential"`
 }
 
 type mfaFactor struct {
@@ -50,8 +52,12 @@ func (s *Server) authMFAEnroll(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
+	if req.FactorType == factorTypeWebAuthn {
+		s.authWebAuthnEnroll(w, r, p, claims, req)
+		return
+	}
 	if req.FactorType != "totp" {
-		writeAPIError(w, httpError(http.StatusBadRequest, "only totp MFA factors are supported"))
+		writeAPIError(w, httpError(http.StatusBadRequest, "only totp and webauthn MFA factors are supported"))
 		return
 	}
 	req.Friendly = strings.TrimSpace(req.Friendly)
@@ -162,12 +168,10 @@ func (s *Server) authMFAChallenge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expires := time.Now().Add(5 * time.Minute)
+	var assertion any
 	err = s.adminTx(r.Context(), p, func(tx pgx.Tx) error {
-		var exists bool
-		if err := tx.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM auth.mfa_factors WHERE id=$1 AND user_id=$2)`, factorID, claims.Subject).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
+		var factorType, factorStatus string
+		if err := tx.QueryRow(r.Context(), `SELECT factor_type,status FROM auth.mfa_factors WHERE id=$1 AND user_id=$2`, factorID, claims.Subject).Scan(&factorType, &factorStatus); err != nil {
 			return httpError(http.StatusNotFound, "MFA factor not found")
 		}
 		// TOTP challenges carry no server nonce, so retaining more than the
@@ -178,6 +182,14 @@ func (s *Server) authMFAChallenge(w http.ResponseWriter, r *http.Request) {
 		if _, err := tx.Exec(r.Context(), `UPDATE auth.mfa_factors SET last_challenged_at=now(),updated_at=now() WHERE id=$1`, factorID); err != nil {
 			return err
 		}
+		if factorType == factorTypeWebAuthn {
+			challenge, err := s.webauthnChallengeTx(r, tx, claims.Subject, factorID, factorStatus, challengeID, expires)
+			if err != nil {
+				return err
+			}
+			assertion = challenge.Response
+			return nil
+		}
 		_, err := tx.Exec(r.Context(), `INSERT INTO auth.mfa_challenges(id,factor_id,user_id,expires_at) VALUES($1,$2,$3,$4)`, challengeID, factorID, claims.Subject, expires)
 		return err
 	})
@@ -185,7 +197,11 @@ func (s *Server) authMFAChallenge(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"id": challengeID, "expires_at": expires.UTC().Format(time.RFC3339Nano)})
+	response := map[string]any{"id": challengeID, "expires_at": expires.UTC().Format(time.RFC3339Nano)}
+	if assertion != nil {
+		response["webauthn"] = map[string]any{"credential_request_options": assertion}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) authMFAVerify(w http.ResponseWriter, r *http.Request) {
@@ -201,6 +217,10 @@ func (s *Server) authMFAVerify(w http.ResponseWriter, r *http.Request) {
 	var req mfaRequest
 	if err = decodeJSON(r, &req); err != nil {
 		writeAPIError(w, err)
+		return
+	}
+	if len(req.Credential) > 0 {
+		s.authWebAuthnVerify(w, r, p, claims, req)
 		return
 	}
 	if req.ChallengeID == "" || len(req.Code) != 6 {
@@ -220,7 +240,7 @@ func (s *Server) authMFAVerify(w http.ResponseWriter, r *http.Request) {
 FROM auth.mfa_challenges c
 JOIN auth.mfa_factors f ON f.id=c.factor_id
 JOIN auth.users u ON u.id=f.user_id
-WHERE c.id=$1 AND c.factor_id=$2 AND c.user_id=$3
+WHERE c.id=$1 AND c.factor_id=$2 AND c.user_id=$3 AND f.factor_type='totp'
 FOR UPDATE OF c,f`, req.ChallengeID, factorID, claims.Subject).Scan(&encrypted, &expires, &verified, &lastCounter, &email)
 		if err != nil || verified != nil || !expires.After(time.Now()) {
 			return httpError(http.StatusBadRequest, "invalid or expired MFA challenge")

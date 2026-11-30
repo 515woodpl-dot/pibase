@@ -71,7 +71,7 @@ database concurrency, a per-project 100 requests/second window, daily request
 counting, and a configurable database-size quota. Unsupported PostgREST syntax
 returns a clear JSON 400 response.
 
-## Auth and TOTP MFA
+## Auth, TOTP MFA and passkeys
 
 Email/password authentication supports signup, confirmation, login, rotating
 refresh tokens, logout, password recovery, user updates, and service-key user
@@ -83,7 +83,37 @@ master key. Challenges expire after five minutes, codes are rate-limited and
 single-use per 30-second counter, and successful verification rotates the
 session to a JWT carrying `aal2` plus a TOTP authentication-method claim.
 Removing the last verified factor makes the next refresh return `aal1`.
-Phone factors, WebAuthn, and recovery codes are not part of M6a.
+Phone factors and recovery codes are not supported.
+
+### Passkeys (WebAuthn) as a second factor
+
+A passkey (fingerprint, face or device PIN) is a second factor next to TOTP,
+using the same endpoints and the same `aal1` to `aal2` session upgrade, with
+`"method":"webauthn"` in the JWT:
+
+1. `POST /auth/v1/factors` `{"factor_type":"webauthn","friendly_name":"..."}`
+   returns `id`, `challenge_id` and `webauthn.credential_creation_options`
+   (pass them to `navigator.credentials.create`, for example through
+   `@simplewebauthn/browser` `startRegistration`).
+2. `POST /auth/v1/factors/{id}/verify` `{"challenge_id","credential"}` finishes
+   registration and returns an `aal2` session.
+3. To step up later: `POST /auth/v1/factors/{id}/challenge` returns
+   `webauthn.credential_request_options`; answer with
+   `POST /auth/v1/factors/{id}/verify` `{"challenge_id","credential"}`.
+
+The relying party is the web app, not the gateway. The browser's `Origin` header
+must be the gateway's own origin or be listed in `PIBASE_WEBAUTHN_ORIGINS`
+(comma-separated exact origins, `https` only in production); other origins get
+403, and a request without an `Origin` gets 400. User verification is always
+required. Attestation is not requested. The credential is encrypted at rest with
+the instance master key (like TOTP secrets) and is re-encrypted when a project is
+exported and imported on another server. A signature counter that goes backwards
+is refused as a possible cloned authenticator, challenges expire after five
+minutes and are single-use, and the existing authentication rate limit applies.
+Removing a verified passkey needs an `aal2` session. Existing projects are
+upgraded to schema version 16 on the next `bootstrap`; the upgrade only widens
+the factor type and adds one nullable column, and can be repeated safely.
+Passkey sign-in without a password is not implemented.
 
 ## Migrations and owner SQL
 
