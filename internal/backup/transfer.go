@@ -653,9 +653,19 @@ func restorePublic(ctx context.Context, adminURL, projectID, database, dump stri
 	if err = os.WriteFile(listFile, []byte(strings.Join(keep, "\n")), 0o600); err != nil {
 		return err
 	}
+	// The project's admin role may not attach the realtime trigger directly (it has no
+	// EXECUTE on realtime.notify_change), so those entries are skipped here and the
+	// tables are re-enabled below through realtime.enable_table().
+	realtimeTables, err := control.StripRealtimeTriggers(listFile)
+	if err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, "pg_restore", "--no-owner", "--role="+admin, "--single-transaction", "--exit-on-error", "--use-list", listFile, "--dbname", u.String(), dump)
 	if output, runErr := cmd.CombinedOutput(); runErr != nil {
 		return fmt.Errorf("restore the project's tables: %s", strings.TrimSpace(redact(string(output), password)))
+	}
+	if err = control.EnableRealtimeTables(ctx, u.String(), admin, realtimeTables); err != nil {
+		return fmt.Errorf("restore realtime updates: %s", redact(err.Error(), password))
 	}
 	return nil
 }
