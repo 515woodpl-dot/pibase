@@ -100,9 +100,18 @@ func BranchProject(ctx context.Context, adminURL, sourceID, name string, masterK
 	if waitErr != nil {
 		return Project{}, fmt.Errorf("list branch archive: %w: %s", waitErr, listErr.String())
 	}
+	// The branch admin may not attach the realtime trigger directly, so those entries are
+	// skipped and the tables re-enabled through realtime.enable_table() after the restore.
+	realtimeTables, err := StripRealtimeTriggers(listPath)
+	if err != nil {
+		return Project{}, err
+	}
 	restoreArgs := []string{"--exit-on-error", "--no-owner", "--no-acl", "--role=" + targetInfo.admin, "--use-list=" + listPath, "--dbname=" + withDatabaseMust(adminURL, targetInfo.database), archivePath}
 	if output, restoreErr := exec.CommandContext(ctx, "pg_restore", restoreArgs...).CombinedOutput(); restoreErr != nil {
 		return Project{}, fmt.Errorf("pg_restore branch target: %w: %s", restoreErr, output)
+	}
+	if err = EnableRealtimeTables(ctx, withDatabaseMust(adminURL, targetInfo.database), targetInfo.admin, realtimeTables); err != nil {
+		return Project{}, fmt.Errorf("restore branch realtime updates: %w", err)
 	}
 	if err = revokeBranchAPIAccess(ctx, withDatabaseMust(adminURL, targetInfo.database), targetInfo); err != nil {
 		return Project{}, fmt.Errorf("revoke branch API access: %w", err)
